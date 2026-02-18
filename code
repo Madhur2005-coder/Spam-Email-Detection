@@ -1,0 +1,557 @@
+"""
+Enhanced Email Spam Detection System
+
+"""
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import seaborn as sns
+import pickle
+import re
+from pathlib import Path
+import warnings
+warnings.filterwarnings('ignore')
+
+# NLP Libraries
+import nltk
+from nltk.corpus import stopwords
+from nltk.stem.porter import PorterStemmer
+
+# Scikit-learn imports
+from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
+from sklearn.model_selection import train_test_split, cross_val_score, GridSearchCV
+from sklearn.naive_bayes import MultinomialNB
+from sklearn.ensemble import RandomForestClassifier, VotingClassifier
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    classification_report,
+    confusion_matrix,
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score,
+    roc_auc_score,
+    roc_curve
+)
+
+# Download required NLTK data
+try:
+    nltk.data.find('corpora/stopwords')
+except LookupError:
+    nltk.download('stopwords', quiet=True)
+
+
+class EnhancedSpamDetector:
+    """
+    Production-ready spam detection system with comprehensive features
+    """
+
+    def __init__(self, vectorizer_type='tfidf', max_features=5000):
+        """
+        Initialize the spam detector
+
+        """
+        self.max_features = max_features
+        self.vectorizer_type = vectorizer_type
+
+        if vectorizer_type == 'tfidf':
+            self.vectorizer = TfidfVectorizer(
+                max_features=max_features,
+                ngram_range=(1, 2),  # Use unigrams and bigrams
+                min_df=2,  # Ignore terms that appear in less than 2 documents
+                max_df=0.8  # Ignore terms that appear in more than 80% of documents
+            )
+        else:
+            self.vectorizer = CountVectorizer(max_features=max_features)
+
+        self.stemmer = PorterStemmer()
+        self.stop_words = set(stopwords.words('english'))
+        self.models = {}
+        self.best_model = None
+        self.best_model_name = None
+
+    def load_data(self, filepath='spam.csv', encoding='ISO-8859-1'):
+        """
+        Load and prepare the spam dataset
+
+
+        """
+        print("Loading dataset...")
+        # Load the CSV and let pandas infer the separator
+        df = pd.read_csv(filepath, encoding=encoding, on_bad_lines='skip')
+
+        # Print column names to diagnose issues
+        print(f"\nColumns after initial load: {df.columns.tolist()}")
+
+        # Keep only the first two columns (v1 and v2) and rename them
+        df = df.iloc[:, :2]
+        df.columns = ['label', 'message']
+
+        # Check for missing values
+        print(f"\nMissing values:\n{df.isnull().sum()}")
+
+        # Drop any null values
+        df = df.dropna()
+
+        print(f"\nDataset shape: {df.shape}")
+        print(f"\nClass distribution:")
+        print(df['label'].value_counts())
+        print(f"\nClass percentages:")
+        print(df['label'].value_counts(normalize=True) * 100)
+
+        return df
+
+    def preprocess_text(self, text):
+        """
+        Preprocess a single text message
+
+        """
+        # Remove non-alphabetic characters
+        text = re.sub('[^a-zA-Z]', ' ', str(text))
+
+        # Convert to lowercase and split
+        text = text.lower().split()
+
+        # Remove stopwords and apply stemming
+        text = [
+            self.stemmer.stem(word)
+            for word in text
+            if word not in self.stop_words
+        ]
+
+        return ' '.join(text)
+
+    def preprocess_corpus(self, messages):
+        """
+        Preprocess entire corpus with progress tracking
+
+
+        """
+        print("\nPreprocessing text data...")
+        corpus = []
+        total = len(messages)
+
+        for i, message in enumerate(messages):
+            if (i + 1) % 1000 == 0 or i == 0:
+                print(f"  Progress: {i + 1}/{total} ({(i + 1) / total * 100:.1f}%)")
+
+            preprocessed = self.preprocess_text(message)
+            corpus.append(preprocessed)
+
+        print(f"✓ Preprocessing complete! Processed {len(corpus)} messages")
+        return corpus
+
+    def prepare_features(self, df):
+        """
+        Prepare features for model training
+
+        """
+        # Preprocess
+        corpus = self.preprocess_corpus(df['message'])
+
+        # Vectorize
+        print(f"\nVectorizing text using {self.vectorizer_type.upper()}...")
+        X = self.vectorizer.fit_transform(corpus).toarray()
+        print(f"Feature matrix shape: {X.shape}")
+
+        # Encode labels (spam=1, ham=0)
+        y = (df['label'] == 'spam').astype(int).values
+
+        # Split data with stratification
+        X_train, X_test, y_train, y_test = train_test_split(
+            X, y,
+            test_size=0.20,
+            random_state=42,
+            stratify=y
+        )
+
+        print(f"\n Data Split:")
+        print(f"  Training samples: {X_train.shape[0]} ({X_train.shape[0] / len(X) * 100:.1f}%)")
+        print(f"  Testing samples:  {X_test.shape[0]} ({X_test.shape[0] / len(X) * 100:.1f}%)")
+        print(f"  Features: {X_train.shape[1]}")
+
+        return X_train, X_test, y_train, y_test
+
+    def train_all_models(self, X_train, y_train):
+        """
+        Train multiple models and compare performance
+
+
+        """
+        # Define models with optimized parameters
+        models = {
+            'Multinomial Naive Bayes': MultinomialNB(alpha=0.1),
+            'Random Forest': RandomForestClassifier(
+                n_estimators=100,
+                max_depth=20,
+                min_samples_split=5,
+                random_state=42,
+                n_jobs=-1
+            ),
+            'Decision Tree': DecisionTreeClassifier(
+                max_depth=15,
+                min_samples_split=10,
+                random_state=42
+            ),
+            'Logistic Regression': LogisticRegression(
+                max_iter=1000,
+                C=1.0,
+                random_state=42,
+                n_jobs=-1
+            )
+        }
+
+        print("\n" + "="*170)
+        print(" TRAINING MODELS WITH 5-FOLD CROSS-VALIDATION")
+        print("="*170)
+
+        cv_scores = {}
+
+        for name, model in models.items():
+            print(f"\n{'─'*170}")
+            print(f"Training: {name}")
+            print(f"{'─'*170}")
+
+            # Train model
+            model.fit(X_train, y_train)
+            self.models[name] = model
+
+            # Cross-validation
+            cv_score = cross_val_score(
+                model, X_train, y_train,
+                cv=5, scoring='accuracy', n_jobs=-1
+            )
+            cv_scores[name] = cv_score
+
+            print(f"  ✓ Training complete")
+            print(f"   CV Accuracy: {cv_score.mean():.4f} (±{cv_score.std():.4f})")
+            print(f"   CV Scores: {[f'{s:.4f}' for s in cv_score]}")
+
+        # Create ensemble model
+        print(f"\n{'─'*170}")
+        print(f"Training: Ensemble (Voting Classifier)")
+        print(f"{'─'*170}")
+
+        ensemble = VotingClassifier(
+            estimators=[
+                ('mnb', models['Multinomial Naive Bayes']),
+                ('rf', models['Random Forest']),
+                ('lr', models['Logistic Regression'])
+            ],
+            voting='soft',
+            n_jobs=-1
+        )
+        ensemble.fit(X_train, y_train)
+
+        cv_score = cross_val_score(
+            ensemble, X_train, y_train,
+            cv=5, scoring='accuracy', n_jobs=-1
+        )
+        self.models['Ensemble'] = ensemble
+        cv_scores['Ensemble'] = cv_score
+
+        print(f"  ✓ Training complete")
+        print(f"   CV Accuracy: {cv_score.mean():.4f} (±{cv_score.std():.4f})")
+
+        # Select best model
+        self.best_model_name = max(cv_scores, key=lambda x: cv_scores[x].mean())
+        self.best_model = self.models[self.best_model_name]
+
+        print("\n" + "="*170)
+        print(f" BEST MODEL: {self.best_model_name}")
+        print(f"Best CV Score: {cv_scores[self.best_model_name].mean():.4f}")
+        print("="*170)
+
+        return cv_scores
+
+    def evaluate_model(self, model_name, X_test, y_test):
+        """
+        Comprehensive model evaluation
+
+
+        """
+        model = self.models[model_name]
+
+        # Predictions
+        y_pred = model.predict(X_test)
+        y_pred_proba = model.predict_proba(X_test)[:, 1]
+
+        # Calculate metrics
+        metrics = {
+            'accuracy': accuracy_score(y_test, y_pred),
+            'precision': precision_score(y_test, y_pred),
+            'recall': recall_score(y_test, y_pred),
+            'f1': f1_score(y_test, y_pred),
+            'roc_auc': roc_auc_score(y_test, y_pred_proba)
+        }
+
+        # Print results
+        print(f"\n{'='*170}")
+        print(f" {model_name.upper()} - TEST SET EVALUATION")
+        print(f"{'='*170}")
+        print(f"  Accuracy:  {metrics['accuracy']:.4f}")
+        print(f"  Precision: {metrics['precision']:.4f}")
+        print(f"  Recall:    {metrics['recall']:.4f}")
+        print(f"  F1-Score:  {metrics['f1']:.4f}")
+        print(f"  ROC-AUC:   {metrics['roc_auc']:.4f}")
+
+        print(f"\n Confusion Matrix:")
+        cm = confusion_matrix(y_test, y_pred)
+        print(f"              Predicted")
+        print(f"              Ham    Spam")
+        print(f"  Actual Ham  {cm[0][0]:<6} {cm[0][1]:<6}")
+        print(f"       Spam   {cm[1][0]:<6} {cm[1][1]:<6}")
+
+        print(f"\n Classification Report:")
+        print(classification_report(
+            y_test, y_pred,
+            target_names=['Ham', 'Spam'],
+            digits=4
+        ))
+
+        return metrics, y_pred, y_pred_proba
+
+    def visualize_results(self, X_test, y_test):
+        """
+        Create comprehensive visualizations
+
+        """
+        fig = plt.figure(figsize=(18, 12))
+        gs = fig.add_gridspec(3, 3, hspace=0.3, wspace=0.3)
+
+        # 1. Model Accuracy Comparison (Bar Chart)
+        ax1 = fig.add_subplot(gs[0, :2])
+        model_names = []
+        accuracies = []
+        colors_list = ['#3498db', '#e74c3c', '#2ecc71', '#f39c12', '#9b59b6']
+
+        for i, (name, model) in enumerate(self.models.items()):
+            y_pred = model.predict(X_test)
+            acc = accuracy_score(y_test, y_pred)
+            model_names.append(name)
+            accuracies.append(acc)
+
+        bars = ax1.barh(model_names, accuracies, color=colors_list[:len(model_names)])
+        ax1.set_xlabel('Accuracy', fontsize=12, fontweight='bold')
+        ax1.set_title('Model Accuracy Comparison', fontsize=14, fontweight='bold')
+        ax1.set_xlim([0.92, 1.0])
+        ax1.grid(axis='x', alpha=0.3)
+
+        for i, (bar, v) in enumerate(zip(bars, accuracies)):
+            ax1.text(v - 0.008, i, f'{v:.4f}',
+                    color='white', fontweight='bold', va='center', fontsize=10)
+
+        # 2. Best Model Confusion Matrix
+        ax2 = fig.add_subplot(gs[0, 2])
+        y_pred = self.best_model.predict(X_test)
+        cm = confusion_matrix(y_test, y_pred)
+
+        sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                   xticklabels=['Ham', 'Spam'],
+                   yticklabels=['Ham', 'Spam'],
+                   ax=ax2, cbar_kws={'label': 'Count'})
+        ax2.set_title(f'Confusion Matrix\n{self.best_model_name}',
+                     fontsize=12, fontweight='bold')
+        ax2.set_ylabel('True Label', fontsize=10)
+        ax2.set_xlabel('Predicted Label', fontsize=10)
+
+        # 3. ROC Curves
+        ax3 = fig.add_subplot(gs[1, :])
+
+        for name, model in self.models.items():
+            y_pred_proba = model.predict_proba(X_test)[:, 1]
+            fpr, tpr, _ = roc_curve(y_test, y_pred_proba)
+            auc = roc_auc_score(y_test, y_pred_proba)
+            ax3.plot(fpr, tpr, label=f'{name} (AUC={auc:.3f})', linewidth=2.5)
+
+        ax3.plot([0, 1], [0, 1], 'k--', label='Random Classifier', linewidth=1.5)
+        ax3.set_xlabel('False Positive Rate', fontsize=12, fontweight='bold')
+        ax3.set_ylabel('True Positive Rate', fontsize=12, fontweight='bold')
+        ax3.set_title('ROC Curves - All Models', fontsize=14, fontweight='bold')
+        ax3.legend(loc='lower right', fontsize=10)
+        ax3.grid(alpha=0.3)
+
+        # 4. Metrics Comparison
+        ax4 = fig.add_subplot(gs[2, :])
+        metrics_names = ['Accuracy', 'Precision', 'Recall', 'F1-Score']
+        x = np.arange(len(metrics_names))
+        width = 0.15
+
+        for i, (name, model) in enumerate(self.models.items()):
+            y_pred = model.predict(X_test)
+            metrics = [
+                accuracy_score(y_test, y_pred),
+                precision_score(y_test, y_pred),
+                recall_score(y_test, y_pred),
+                f1_score(y_test, y_pred)
+            ]
+            ax4.bar(x + i * width, metrics, width,
+                   label=name, alpha=0.8)
+
+        ax4.set_ylabel('Score', fontsize=12, fontweight='bold')
+        ax4.set_xlabel('Metrics', fontsize=12, fontweight='bold')
+        ax4.set_title('Performance Metrics Comparison', fontsize=14, fontweight='bold')
+        ax4.set_xticks(x + width * (len(self.models) - 1) / 2)
+        ax4.set_xticklabels(metrics_names)
+        ax4.legend(loc='lower right', fontsize=9)
+        ax4.grid(axis='y', alpha=0.3)
+        ax4.set_ylim([0.92, 1.0])
+
+        plt.savefig('spam_detection_comprehensive_results.png',
+                   dpi=300, bbox_inches='tight')
+        print("\n✓ Visualization saved as 'spam_detection_comprehensive_results.png'")
+        plt.show()
+
+    def predict(self, message):
+        """
+        Predict if a message is spam
+
+        """
+        if self.best_model is None:
+            raise ValueError("Model not trained. Train the model first.")
+
+        # Preprocess
+        preprocessed = self.preprocess_text(message)
+
+        # Vectorize
+        vectorized = self.vectorizer.transform([preprocessed]).toarray()
+
+        # Predict
+        prediction = self.best_model.predict(vectorized)[0]
+        probability = self.best_model.predict_proba(vectorized)[0]
+
+        return {
+            'message': message,
+            'is_spam': bool(prediction),
+            'label': 'Spam' if prediction else 'Ham',
+            'spam_probability': float(probability[1]),
+            'ham_probability': float(probability[0]),
+            'confidence': float(max(probability))
+        }
+
+    def save_models(self, directory='models'):
+        """
+        Save all trained models
+
+        """
+        Path(directory).mkdir(exist_ok=True)
+
+        print(f"\n Saving models to '{directory}/' directory...")
+
+        # Save individual models
+        for name, model in self.models.items():
+            filename = f"{directory}/{name.replace(' ', '_')}.pkl"
+            with open(filename, 'wb') as f:
+                pickle.dump(model, f)
+            print(f"  ✓ Saved: {filename}")
+
+        # Save complete detector
+        detector_data = {
+            'vectorizer': self.vectorizer,
+            'best_model': self.best_model,
+            'best_model_name': self.best_model_name,
+            'models': self.models
+        }
+
+        with open(f'{directory}/complete_spam_detector.pkl', 'wb') as f:
+            pickle.dump(detector_data, f)
+
+        print(f"  ✓ Saved: {directory}/complete_spam_detector.pkl")
+        print(f"\n All models saved successfully!")
+
+    @classmethod
+    def load_detector(cls, filepath='models/complete_spam_detector.pkl'):
+        """
+        Load a saved detector
+
+
+        """
+        with open(filepath, 'rb') as f:
+            data = pickle.load(f)
+
+        detector = cls()
+        detector.vectorizer = data['vectorizer']
+        detector.best_model = data['best_model']
+        detector.best_model_name = data['best_model_name']
+        detector.models = data['models']
+
+        print(f" Detector loaded from '{filepath}'")
+        print(f" Best model: {detector.best_model_name}")
+
+        return detector
+
+
+def main():
+    """
+    Main execution function
+    """
+    print("="*170)
+    print(" ENHANCED EMAIL SPAM DETECTION SYSTEM")
+    print("="*170)
+
+    # Initialize detector
+    detector = EnhancedSpamDetector(vectorizer_type='tfidf', max_features=5000)
+
+    # Load data
+    df = detector.load_data('spam.csv')
+
+    # Prepare features
+    X_train, X_test, y_train, y_test = detector.prepare_features(df)
+
+    # Train all models
+    cv_scores = detector.train_all_models(X_train, y_train)
+
+    # Evaluate best model
+    metrics, y_pred, y_pred_proba = detector.evaluate_model(
+        detector.best_model_name, X_test, y_test
+    )
+
+    # Evaluate all models
+    print("\n" + "="*170)
+    print(" EVALUATING ALL MODELS")
+    print("="*170)
+
+    for name in detector.models.keys():
+        if name != detector.best_model_name:
+            detector.evaluate_model(name, X_test, y_test)
+
+    # Visualize results
+    print("\n" + "="*170)
+    print(" CREATING VISUALIZATIONS")
+    print("="*170)
+    detector.visualize_results(X_test, y_test)
+
+    # Save models
+    detector.save_models()
+
+    # Test predictions
+    print("\n" + "="*170)
+    print(" TESTING PREDICTIONS")
+    print("="*170)
+
+    test_messages = [
+        "Hi, can we reschedule our meeting for tomorrow?",
+        "URGENT! You have won $1,000,000! Click here NOW!!!",
+        "Thanks for your help with the project yesterday",
+        "FREE PRIZE!!! Click here for amazing deals and WIN NOW!",
+        "Let's grab lunch sometime next week",
+        "Congratulations! You've been selected for a FREE vacation"
+    ]
+
+    for msg in test_messages:
+        result = detector.predict(msg)
+        emoji = "🚨" if result['is_spam'] else "✅"
+        print(f"\n{emoji} Message: {msg[:60]}...")
+        print(f"   Prediction: {result['label']}")
+        print(f"   Confidence: {result['confidence']:.2%}")
+        print(f"   Spam Probability: {result['spam_probability']:.2%}")
+
+    print("\n" + "="*170)
+    print(" SPAM DETECTION SYSTEM READY!")
+    print("="*170)
+
+
+if __name__ == "__main__":
+    main()
